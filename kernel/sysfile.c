@@ -180,9 +180,7 @@ sys_link(void)
   if ((dp = nameiparent(new, name)) == 0)
     goto bad;
   ilock(dp);
-  // dp may have been unlinked while we resolved it; linking into an
-  // orphaned directory leaks ip (itrunc discards the record without
-  // dropping ip->nlink).  create() has the same guard.
+  // Never install a link in an orphaned directory.
   if (dp->nlink == 0) {
     iunlockput(dp);
     goto bad;
@@ -293,12 +291,32 @@ renameentry(struct inode *dp, uint off, char *name, uint inum)
     panic("rename: directory slot");
 }
 
+// With the namespace lock held, ".." links stay fixed during this
+// walk. Take only one inode lock at a time, as in namex().
+static int
+renamecycle(struct inode *dp, struct inode *ip)
+{
+  dp = idup(dp);
+  while (dp != ip && dp->inum != ROOTINO) {
+    ilock(dp);
+    struct inode *parent = dirlookup(dp, "..", 0);
+    iunlockput(dp);
+    if (!parent)
+      return 1;
+    dp = parent;
+  }
+  int cycle = dp == ip;
+  iput(dp);
+  return cycle;
+}
+
 uint64
 sys_rename(void)
 {
   char old[MAXPATH], new[MAXPATH], oname[DIRSIZ], nname[DIRSIZ];
   struct inode *odp, *ndp, *ip = 0, *tp = 0;
-  uint ooff, noff;
+  uint ooff, noff, dotdotoff;
+  int movingdir = 0;
   int result = -1;
 
   if (argstr(0, old, MAXPATH) < 0 || argstr(1, new, MAXPATH) < 0)
@@ -312,15 +330,25 @@ sys_rename(void)
       namecmp(nname, ".") == 0 || namecmp(nname, "..") == 0)
     goto out;
 
-  // Other namespace writers are excluded. Readers hold at most one
-  // inode lock, so we can lock source parent, destination parent, then
-  // children, collapsing aliases before locking them.
+  ilock(odp);
+  ip = dirlookup(odp, oname, &ooff);
+  iunlock(odp);
+  if (!ip)
+    goto out;
+
+  if (odp != ndp) {
+    ilock(ip);
+    movingdir = ip->type == T_DIR;
+    iunlock(ip);
+    if (movingdir && renamecycle(ndp, ip))
+      goto out;
+  }
+
+  // The namespace lock keeps the source slot and both parents stable.
+  // Hold both parents across the edit so lookups cannot see half a move.
   ilock(odp);
   if (ndp != odp)
     ilock(ndp);
-  ip = dirlookup(odp, oname, &ooff);
-  if (!ip)
-    goto unlock_parents;
   tp = dirlookup(ndp, nname, &noff);
   if (ip == ndp || tp == odp)
     goto unlock_parents;
@@ -332,8 +360,19 @@ sys_rename(void)
   ilock(ip);
   if (tp)
     ilock(tp);
-  if (ip->type == T_DIR || (tp && tp->type == T_DIR))
+  if (tp && ((ip->type == T_DIR) != (tp->type == T_DIR) ||
+             (tp->type == T_DIR && !isdirempty(tp))))
     goto unlock_children;
+  if (movingdir) {
+    if (!tp && ndp->nlink >= NLINK_MAX)
+      goto unlock_children;
+    struct inode *parent = dirlookup(ip, "..", &dotdotoff);
+    int valid = parent == odp;
+    if (parent)
+      iput(parent);
+    if (!valid)
+      goto unlock_children;
+  }
 
   if (!tp && odp == ndp) {
     // A new name in the same directory can reuse the source slot.
@@ -343,10 +382,21 @@ sys_rename(void)
       renameentry(ndp, noff, nname, ip->inum);
       tp->nlink--;
       iupdate(tp);
+      if (tp->type == T_DIR) {
+        ndp->nlink--;
+        iupdate(ndp);
+      }
     } else if (dirlink(ndp, nname, ip->inum) < 0) {
       goto unlock_children;
     }
     renameentry(odp, ooff, 0, 0);
+  }
+  if (movingdir) {
+    renameentry(ip, dotdotoff, "..", ndp->inum);
+    odp->nlink--;
+    ndp->nlink++;
+    iupdate(odp);
+    iupdate(ndp);
   }
   result = 0;
 
