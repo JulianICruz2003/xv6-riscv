@@ -16,6 +16,31 @@
 #include "file.h"
 #include "fcntl.h"
 
+// Serialize directory entry and parent changes. A namespace operation
+// reserves its log space before taking this lock and releases it before
+// ending the transaction. Lookups still use the ordinary inode locks.
+static struct sleeplock namespacelock;
+
+void
+namespaceinit(void)
+{
+  initsleeplock(&namespacelock, "namespace");
+}
+
+static void
+begin_namespace(void)
+{
+  begin_op();
+  acquiresleep(&namespacelock);
+}
+
+static void
+end_namespace(void)
+{
+  releasesleep(&namespacelock);
+  end_op();
+}
+
 // Fetch the nth word-sized system call argument as a file descriptor
 // and return both the descriptor and the corresponding struct file.
 static int
@@ -129,22 +154,22 @@ sys_link(void)
   if (argstr(0, old, MAXPATH) < 0 || argstr(1, new, MAXPATH) < 0)
     return -1;
 
-  begin_op();
+  begin_namespace();
   if ((ip = namei(old)) == 0) {
-    end_op();
+    end_namespace();
     return -1;
   }
 
   ilock(ip);
   if (ip->type == T_DIR) {
     iunlockput(ip);
-    end_op();
+    end_namespace();
     return -1;
   }
 
   if (ip->nlink >= NLINK_MAX) {
     iunlockput(ip);
-    end_op();
+    end_namespace();
     return -1;
   }
 
@@ -169,7 +194,7 @@ sys_link(void)
   iunlockput(dp);
   iput(ip);
 
-  end_op();
+  end_namespace();
 
   return 0;
 
@@ -178,7 +203,7 @@ bad:
   ip->nlink--;
   iupdate(ip);
   iunlockput(ip);
-  end_op();
+  end_namespace();
   return -1;
 }
 
@@ -209,9 +234,9 @@ sys_unlink(void)
   if (argstr(0, path, MAXPATH) < 0)
     return -1;
 
-  begin_op();
+  begin_namespace();
   if ((dp = nameiparent(path, name)) == 0) {
-    end_op();
+    end_namespace();
     return -1;
   }
 
@@ -245,14 +270,92 @@ sys_unlink(void)
   iupdate(ip);
   iunlockput(ip);
 
-  end_op();
+  end_namespace();
 
   return 0;
 
 bad:
   iunlockput(dp);
-  end_op();
+  end_namespace();
   return -1;
+}
+
+// Update an existing slot. Its directory data block is already allocated.
+static void
+renameentry(struct inode *dp, uint off, char *name, uint inum)
+{
+  struct dirent de = {0};
+
+  if (name)
+    strncpy(de.name, name, DIRSIZ);
+  de.inum = inum;
+  if (writei(dp, 0, (uint64)&de, off, sizeof(de)) != sizeof(de))
+    panic("rename: directory slot");
+}
+
+uint64
+sys_rename(void)
+{
+  char old[MAXPATH], new[MAXPATH], oname[DIRSIZ], nname[DIRSIZ];
+  struct inode *odp, *ndp, *ip = 0, *tp = 0;
+  uint ooff, noff;
+  int result = -1;
+
+  if (argstr(0, old, MAXPATH) < 0 || argstr(1, new, MAXPATH) < 0)
+    return -1;
+
+  begin_namespace();
+  odp = nameiparent(old, oname);
+  ndp = nameiparent(new, nname);
+  if (!odp || !ndp || odp != ndp ||
+      namecmp(oname, ".") == 0 || namecmp(oname, "..") == 0 ||
+      namecmp(nname, ".") == 0 || namecmp(nname, "..") == 0)
+    goto out;
+
+  ilock(odp);
+  ip = dirlookup(odp, oname, &ooff);
+  if (!ip)
+    goto unlock_parents;
+  tp = dirlookup(ndp, nname, &noff);
+  if (tp == ip) {
+    result = 0;
+    goto unlock_parents;
+  }
+
+  ilock(ip);
+  if (tp)
+    ilock(tp);
+  if (ip->type == T_DIR || (tp && tp->type == T_DIR))
+    goto unlock_children;
+
+  if (tp) {
+    renameentry(ndp, noff, nname, ip->inum);
+    renameentry(odp, ooff, 0, 0);
+    tp->nlink--;
+    iupdate(tp);
+  } else {
+    // A new name in the same directory can reuse the source slot.
+    renameentry(odp, ooff, nname, ip->inum);
+  }
+  result = 0;
+
+unlock_children:
+  if (tp)
+    iunlock(tp);
+  iunlock(ip);
+unlock_parents:
+  iunlock(odp);
+out:
+  if (tp)
+    iput(tp);
+  if (ip)
+    iput(ip);
+  if (ndp)
+    iput(ndp);
+  if (odp)
+    iput(odp);
+  end_namespace();
+  return result;
 }
 
 static struct inode *
@@ -341,7 +444,9 @@ sys_open(void)
   begin_op();
 
   if (omode & O_CREATE) {
+    acquiresleep(&namespacelock);
     ip = create(path, T_FILE, 0, 0);
+    releasesleep(&namespacelock);
     if (ip == 0) {
       end_op();
       return -1;
@@ -401,13 +506,13 @@ sys_mkdir(void)
   char path[MAXPATH];
   struct inode *ip;
 
-  begin_op();
+  begin_namespace();
   if (argstr(0, path, MAXPATH) < 0 || (ip = create(path, T_DIR, 0, 0)) == 0) {
-    end_op();
+    end_namespace();
     return -1;
   }
   iunlockput(ip);
-  end_op();
+  end_namespace();
   return 0;
 }
 
@@ -418,16 +523,16 @@ sys_mknod(void)
   char path[MAXPATH];
   int major, minor;
 
-  begin_op();
+  begin_namespace();
   argint(1, &major);
   argint(2, &minor);
   if ((argstr(0, path, MAXPATH)) < 0 ||
       (ip = create(path, T_DEVICE, major, minor)) == 0) {
-    end_op();
+    end_namespace();
     return -1;
   }
   iunlockput(ip);
-  end_op();
+  end_namespace();
   return 0;
 }
 
