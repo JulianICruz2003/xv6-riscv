@@ -379,6 +379,7 @@ sys_open(void)
   } else {
     f->type = FD_INODE;
     f->off = 0;
+    f->append = (omode & O_APPEND) != 0;
   }
   f->ip = ip;
   f->readable = !(omode & O_WRONLY);
