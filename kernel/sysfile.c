@@ -307,16 +307,23 @@ sys_rename(void)
   begin_namespace();
   odp = nameiparent(old, oname);
   ndp = nameiparent(new, nname);
-  if (!odp || !ndp || odp != ndp ||
+  if (!odp || !ndp || odp->dev != ndp->dev ||
       namecmp(oname, ".") == 0 || namecmp(oname, "..") == 0 ||
       namecmp(nname, ".") == 0 || namecmp(nname, "..") == 0)
     goto out;
 
+  // Other namespace writers are excluded. Readers hold at most one
+  // inode lock, so we can lock source parent, destination parent, then
+  // children, collapsing aliases before locking them.
   ilock(odp);
+  if (ndp != odp)
+    ilock(ndp);
   ip = dirlookup(odp, oname, &ooff);
   if (!ip)
     goto unlock_parents;
   tp = dirlookup(ndp, nname, &noff);
+  if (ip == ndp || tp == odp)
+    goto unlock_parents;
   if (tp == ip) {
     result = 0;
     goto unlock_parents;
@@ -328,14 +335,18 @@ sys_rename(void)
   if (ip->type == T_DIR || (tp && tp->type == T_DIR))
     goto unlock_children;
 
-  if (tp) {
-    renameentry(ndp, noff, nname, ip->inum);
-    renameentry(odp, ooff, 0, 0);
-    tp->nlink--;
-    iupdate(tp);
-  } else {
+  if (!tp && odp == ndp) {
     // A new name in the same directory can reuse the source slot.
     renameentry(odp, ooff, nname, ip->inum);
+  } else {
+    if (tp) {
+      renameentry(ndp, noff, nname, ip->inum);
+      tp->nlink--;
+      iupdate(tp);
+    } else if (dirlink(ndp, nname, ip->inum) < 0) {
+      goto unlock_children;
+    }
+    renameentry(odp, ooff, 0, 0);
   }
   result = 0;
 
@@ -344,6 +355,8 @@ unlock_children:
     iunlock(tp);
   iunlock(ip);
 unlock_parents:
+  if (ndp != odp)
+    iunlock(ndp);
   iunlock(odp);
 out:
   if (tp)

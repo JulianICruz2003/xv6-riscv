@@ -62,10 +62,10 @@ bzero(int dev, int bno)
 
 // Blocks.
 
-// Allocate a zeroed disk block.
-// returns 0 if out of disk space.
+// Reserve a disk block without changing its contents.
+// Returns 0 if out of disk space.
 static uint
-balloc(uint dev)
+balloc_unzeroed(uint dev)
 {
   int b, bi, m;
   struct buf *bp;
@@ -79,7 +79,6 @@ balloc(uint dev)
         bp->data[bi / 8] |= m;           // Mark block in use.
         log_write(bp);
         brelse(bp);
-        bzero(dev, b + bi);
         return b + bi;
       }
     }
@@ -87,6 +86,16 @@ balloc(uint dev)
   }
   printk("balloc: out of blocks\n");
   return 0;
+}
+
+// Allocate a zeroed disk block.
+static uint
+balloc(uint dev)
+{
+  uint addr = balloc_unzeroed(dev);
+  if (addr)
+    bzero(dev, addr);
+  return addr;
 }
 
 // Free a disk block.
@@ -435,14 +444,26 @@ bmap(struct inode *ip, uint bn)
   bn -= NDIRECT;
 
   if (bn < NINDIRECT) {
-    // Load indirect block, allocating if necessary.
-    if ((addr = ip->addrs[NDIRECT]) == 0) {
-      addr = balloc(ip->dev);
-      if (addr == 0)
+    uint indirect = ip->addrs[NDIRECT];
+    if (indirect == 0) {
+      // Publish the indirect block only after both allocations succeed.
+      indirect = balloc_unzeroed(ip->dev);
+      if (indirect == 0)
         return 0;
-      ip->addrs[NDIRECT] = addr;
+      addr = balloc(ip->dev);
+      if (addr == 0) {
+        bfree(ip->dev, indirect);
+        return 0;
+      }
+      bzero(ip->dev, indirect);
+      ip->addrs[NDIRECT] = indirect;
+      bp = bread(ip->dev, indirect);
+      ((uint *)bp->data)[bn] = addr;
+      log_write(bp);
+      brelse(bp);
+      return addr;
     }
-    bp = bread(ip->dev, addr);
+    bp = bread(ip->dev, indirect);
     a = (uint *)bp->data;
     if ((addr = a[bn]) == 0) {
       addr = balloc(ip->dev);
