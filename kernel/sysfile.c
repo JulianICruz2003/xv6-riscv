@@ -422,7 +422,7 @@ out:
 }
 
 static struct inode *
-create(char *path, short type, short major, short minor)
+create(char *path, short type, short major, short minor, int *created)
 {
   struct inode *ip, *dp;
   char name[DIRSIZ];
@@ -479,6 +479,8 @@ create(char *path, short type, short major, short minor)
   }
 
   iunlockput(dp);
+  if (created)
+    *created = 1;
 
   return ip;
 
@@ -495,7 +497,7 @@ uint64
 sys_open(void)
 {
   char path[MAXPATH];
-  int fd, omode;
+  int fd, omode, created = 0;
   struct file *f;
   struct inode *ip;
   int n;
@@ -508,7 +510,7 @@ sys_open(void)
 
   if (omode & O_CREATE) {
     acquiresleep(&namespacelock);
-    ip = create(path, T_FILE, 0, 0);
+    ip = create(path, T_FILE, 0, 0, &created);
     releasesleep(&namespacelock);
     if (ip == 0) {
       end_op();
@@ -553,12 +555,21 @@ sys_open(void)
   f->readable = !(omode & O_WRONLY);
   f->writable = (omode & O_WRONLY) || (omode & O_RDWR);
 
-  if ((omode & O_TRUNC) && ip->type == T_FILE) {
-    itrunc(ip);
-  }
-
+  int truncate = (omode & O_TRUNC) && ip->type == T_FILE && !created;
   iunlock(ip);
   end_op();
+
+  if (truncate) {
+    // The open file pins ip. Finish lookup/create before waiting for
+    // writers, so the wait holds neither log space nor namespace locks.
+    acquiresleep(&ip->writelock);
+    begin_op();
+    ilock(ip);
+    itrunc(ip);
+    iunlock(ip);
+    end_op();
+    releasesleep(&ip->writelock);
+  }
 
   return fd;
 }
@@ -570,7 +581,7 @@ sys_mkdir(void)
   struct inode *ip;
 
   begin_namespace();
-  if (argstr(0, path, MAXPATH) < 0 || (ip = create(path, T_DIR, 0, 0)) == 0) {
+  if (argstr(0, path, MAXPATH) < 0 || (ip = create(path, T_DIR, 0, 0, 0)) == 0) {
     end_namespace();
     return -1;
   }
@@ -590,7 +601,7 @@ sys_mknod(void)
   argint(1, &major);
   argint(2, &minor);
   if ((argstr(0, path, MAXPATH)) < 0 ||
-      (ip = create(path, T_DEVICE, major, minor)) == 0) {
+      (ip = create(path, T_DEVICE, major, minor, 0)) == 0) {
     end_namespace();
     return -1;
   }

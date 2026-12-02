@@ -196,6 +196,7 @@ iinit()
 
   initlock(&itable.lock, "itable");
   for (i = 0; i < NINODE; i++) {
+    initsleeplock(&itable.inode[i].writelock, "inode write");
     initsleeplock(&itable.inode[i].lock, "inode");
   }
 }

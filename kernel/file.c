@@ -152,6 +152,11 @@ filewrite(struct file *f, uint64 addr, int n)
     // and 2 blocks of slop for non-aligned writes.
     int max = ((MAXOPBLOCKS - 1 - 1 - 2) / 2) * BSIZE;
     int i = 0;
+
+    // Take this lock before reserving log space, even for non-append
+    // writers. Release the inode lock between chunks so other
+    // transactions can finish while we wait for log space.
+    acquiresleep(&f->ip->writelock);
     while (i < n) {
       int n1 = n - i;
       if (n1 > max)
@@ -172,6 +177,7 @@ filewrite(struct file *f, uint64 addr, int n)
       }
       i += r;
     }
+    releasesleep(&f->ip->writelock);
     ret = (i == n ? n : -1);
   } else {
     panic("filewrite");
